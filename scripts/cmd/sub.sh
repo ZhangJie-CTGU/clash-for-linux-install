@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+# shellcheck disable=SC1091  # 独立 source（测试）时补载依赖；经 clashctl.sh 加载时已存在。
+declare -F _clashctl_run_in_bash >/dev/null 2>&1 || . "${BASH_SOURCE[0]%/*}/../lib/shell.sh"
+
 # ── 术语约定 ──────────────────────────────────────────────────
 #   name    订阅名称：用户可见/输入的唯一键，允许中文/emoji/空格
 #   path    该订阅在磁盘上的配置文件路径（权威来源，文件名已安全化）
@@ -15,7 +18,12 @@ clashsub() {
         ;;
     esac
 
-    _sub_migrate
+    # 订阅命令使用 Bash 数组及文件描述符语法；交给 Bash 子进程执行。
+    if ! _clashctl_in_bash; then
+        _clashctl_run_in_bash clashsub "$@"
+        return
+    fi
+
 
     case "${1:-}" in
     add)
@@ -131,20 +139,36 @@ _logging_sub() {
 # 串行化所有订阅写操作（含 cron 自动更新）：交互与下载在锁外完成，
 # 仅把“改元数据 + 落盘”的临界区放进锁内。加锁实现内部禁止再调用本函数
 # （临界区之间改用 _xxx_locked 内层函数组合），以免自我死锁。
-# 无 flock 时降级为直接执行（尽力而为）。
-_with_profiles_lock() {
-    command -v flock >/dev/null 2>&1 || {
-        "$@"
-        return
-    }
-    (
-        flock -w 60 9 || {
+# 使用原子 mkdir 取得锁；独立子 shell 负责退出时清理，不改变调用方的 trap。
+# .d 后缀避开旧版本可能保留的 profiles.lock 普通文件。
+_with_profiles_lock() (
+    if ! declare -F _directory_lock_acquire >/dev/null 2>&1; then
+        local lock_lib_dir
+        lock_lib_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../lib" && pwd -P) || return 1
+        # shellcheck source=scripts/lib/operation-lock.sh
+        . "$lock_lib_dir/operation-lock.sh" || return 1
+    fi
+
+    local lock_dir="${CLASH_PROFILES_LOCK}.d" lock_pid='' lock_token='' rc=0
+    # 先设置清理：取锁过程收到信号时，由共享实现先完成所有者记录再退出。
+    trap 'trap "" HUP INT TERM; _directory_lock_release "$lock_dir" "${lock_pid:-${_DIRECTORY_LOCK_PID:-}}" "${lock_token:-${_DIRECTORY_LOCK_TOKEN:-}}"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    _directory_lock_acquire "$lock_dir" 60 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 1 ]; then
             _errorcat "另一订阅操作正在进行（可能是定时更新），请稍后再试"
-            exit 1
-        }
-        "$@"
-    ) 9>>"$CLASH_PROFILES_LOCK"
-}
+        else
+            _errorcat "无法安全创建订阅操作锁，本次未修改订阅"
+        fi
+        _directory_lock_report "$lock_dir"
+        return 1
+    fi
+    lock_pid=$_DIRECTORY_LOCK_PID
+    lock_token=$_DIRECTORY_LOCK_TOKEN
+    "$@"
+)
 
 # 下载并校验订阅到独立的临时工作文件（mktemp，避免固定路径的并发互踩）。
 #   用法：_sub_download <url> <strategy(auto|raw|convert)>
@@ -172,7 +196,14 @@ _sub_download() {
     err_log="${work}.err"
 
     case $strategy in
-    convert) _download_convert_config "$work" "$url" 2>"$err_log" ;;
+    convert)
+        {
+            _download_convert_config "$work" "$url" &&
+                _normalize_sub_config "$work" &&
+                _valid_config "$work" &&
+                _valid_sub_nodes "$work"
+        } 2>"$err_log"
+        ;;
     raw) _download_config "$work" "$url" false 2>"$err_log" ;;
     *) _download_config "$work" "$url" true 2>"$err_log" ;;
     esac
@@ -279,39 +310,6 @@ _sub_filename() {
     printf '%s' "$path"
 }
 
-# 一次性把旧的数字 id 模型迁移为 name 模型（幂等：以 id 字段存在为哨兵）
-_sub_migrate() {
-    [ -f "$CLASH_PROFILES_META" ] || return 0
-    "$BIN_YQ" -e '([.profiles // [] | .[] | select(has("id"))] | length) > 0' \
-        "$CLASH_PROFILES_META" >/dev/null 2>&1 || return 0
-
-    local count i url name
-    count=$("$BIN_YQ" '.profiles // [] | length' "$CLASH_PROFILES_META")
-    for ((i = 0; i < count; i++)); do
-        IDX=$i "$BIN_YQ" -e '.profiles[env(IDX)] | has("name")' "$CLASH_PROFILES_META" >/dev/null 2>&1 && continue
-        url=$(IDX=$i "$BIN_YQ" '.profiles[env(IDX)].url // ""' "$CLASH_PROFILES_META")
-        name=$(_sub_unique_name "$(_sub_default_name "$url")")
-        IDX=$i PROFILE_NAME=$name "$BIN_YQ" -i '.profiles[env(IDX)].name = strenv(PROFILE_NAME)' "$CLASH_PROFILES_META"
-    done
-
-    # 顶层 use 若是旧的数字 id，映射为对应 name
-    local use mapped
-    use=$("$BIN_YQ" '.use // "" | tostring' "$CLASH_PROFILES_META")
-    if [ -n "$use" ] && [[ "$use" =~ ^[0-9]+$ ]]; then
-        mapped=$(PROFILE_ID=$use "$BIN_YQ" \
-            '.profiles // [] | .[] | select((.id // "" | tostring) == strenv(PROFILE_ID)) | .name // ""' \
-            "$CLASH_PROFILES_META" | head -n1)
-        if [ -n "$mapped" ]; then
-            PROFILE_NAME=$mapped "$BIN_YQ" -i '.use = strenv(PROFILE_NAME)' "$CLASH_PROFILES_META"
-        else
-            "$BIN_YQ" -i '.use = ""' "$CLASH_PROFILES_META"
-        fi
-    fi
-
-    "$BIN_YQ" -i 'del(.profiles[].id)' "$CLASH_PROFILES_META"
-    _logging_sub "🔄 已将订阅数据迁移为 name 模式"
-}
-
 ########################################
 #            交互式选择
 ########################################
@@ -326,7 +324,7 @@ _sub_hint_fzf() {
     command -v fzf >&/dev/null && return 0
 
     _SUB_FZF_HINT_SHOWN=true
-    _okcat '💡' '未检测到 fzf，已使用编号选择；安装 fzf 可启用搜索式选择界面。' >&2
+    _ui_info '未检测到 fzf，已使用编号选择；安装 fzf 可启用搜索式选择界面。'
 }
 
 # 交互选择一个订阅：选中的 name 输出到 stdout，菜单打到 stderr。
@@ -428,7 +426,7 @@ _sub_pick() {
             "${_SUB_EXPIRES[$i]}" >&2
     done
     local choice
-    printf '%s' "$(_okcat '✈️ ' "$prompt")" >&2
+    printf '%s' "$prompt" >&2
     read -r choice
     [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le ${#_SUB_NAMES[@]} ] && {
         printf '%s\n' "${_SUB_NAMES[$((choice - 1))]}"
@@ -451,15 +449,21 @@ sub_add() {
             cat <<EOF
 
 Usage:
-  clashctl sub add [OPTIONS] <url>   # 省略 url 时交互式输入
+  clashctl sub add [选项] [URL]
+
+下载并校验订阅，成功后保存；默认不启用。省略 URL 时交互输入。
+默认直接校验下载内容，失败时尝试转换并重新校验。
 
 Options:
-  -n, --name <name>   指定订阅名称（省略时自动取机场名/链接 host）
-  -u, --use           添加后立即使用该订阅
-  --convert           始终经 subconverter 转换（默认 auto：原生有效则直用，否则回退转换）
-  --raw               仅下载，不转换（校验失败即失败）
-  -t, --timeout <秒>  单次命令级下载超时（默认 ${CLASHCTL_SUB_TIMEOUT:-20} 秒，可在 .env 全局配置）
-  --ua <UA>           单次命令级下载 UA（默认 ${CLASHCTL_SUB_UA:-clash-verge/v2.4.0}，可在 .env 全局配置）
+  -n, --name <名称>   指定名称（默认取订阅文件名或链接域名）
+  -u, --use           保存后立即启用
+  --raw               不转换，直接校验下载内容
+  --convert           强制转换后校验
+  -t, --timeout <秒>  下载超时（默认 ${CLASHCTL_SUB_TIMEOUT:-20} 秒）
+  --ua <UA>           请求 User-Agent（默认 ${CLASHCTL_SUB_UA:-clash-verge/v2.4.0}）
+
+--raw 和 --convert 仅对本次添加生效，更新时需重新指定。
+示例：clashctl sub add --use "<URL>"
 
 EOF
             return 0
@@ -541,8 +545,7 @@ EOF
 
     [ -z "$url" ] && [ $# -gt 0 ] && url=$1
     [ -z "$url" ] && {
-        printf '%s' "$(_okcat '✈️ ' '请输入要添加的订阅链接：')"
-        read -r url
+        _read_subscription_url url '请输入要添加的订阅链接：' || return 1
         [ -z "$url" ] && {
             _errorcat "订阅链接不能为空"
             return 1
@@ -568,7 +571,10 @@ ${_SUB_DL_DEBUG_HINT:-转换日志：$BIN_SUBCONVERTER_LOG}"
         return 1
     }
 
-    _with_profiles_lock _sub_add_locked "$name" "$url" "$use_after_add" "$_SUB_DL_FILE" "$FETCH_USERINFO" "$FETCH_FILENAME"
+    local dl_file=$_SUB_DL_FILE rc=0
+    _with_profiles_lock _sub_add_locked "$name" "$url" "$use_after_add" "$dl_file" "$FETCH_USERINFO" "$FETCH_FILENAME" || rc=$?
+    [ "$rc" -eq 0 ] || /usr/bin/rm -f -- "$dl_file"
+    return "$rc"
 }
 
 # 临界区：确定唯一名称/路径、落盘、写入元数据（可选立即启用）
@@ -614,9 +620,11 @@ _sub_add_locked() {
             }]
         ' "$CLASH_PROFILES_META"
 
-    _logging_sub "➕ 已添加订阅：[$name] $url"
-    _okcat '🎉' "订阅已添加：[$name] $url"
-    [ "$use_after_add" = true ] && _sub_use_locked "$name"
+    _logging_sub "➕ 已添加订阅：[$name]"
+    _okcat '🎉' "订阅已添加：[$name]"
+    if [ "$use_after_add" = true ]; then
+        _sub_use_locked "$name"
+    fi
 }
 
 _sub_del() {
@@ -625,9 +633,9 @@ _sub_del() {
         cat <<EOF
 
 Usage:
-  clashctl sub del <name>
+  clashctl sub del [名称]
 
-删除指定订阅（正在使用中的订阅需先切换）。省略 name 时交互选择。
+删除订阅；省略名称时交互选择。正在使用的订阅需先切换。
 
 EOF
         return 0
@@ -727,7 +735,8 @@ _sub_list() {
 Usage:
   clashctl sub ls
 
-列出全部订阅（纯输出，不交互）：当前(*) / 名称 / 更新时间 / 流量 / 到期 / 链接。
+列出全部订阅，不进入交互选择。当前订阅以 * 标记。
+显示名称、更新时间、流量、到期时间和链接。
 
 EOF
         return 0
@@ -737,7 +746,7 @@ EOF
     _sub_load
 
     [ ${#_SUB_NAMES[@]} -eq 0 ] && {
-        _okcat '📭' '暂无订阅，使用 clashctl sub add <url> 添加'
+        _ui_emit_fd 1 info '暂无订阅，使用 clashctl sub add <url> 添加'
         return 0
     }
 
@@ -788,10 +797,10 @@ _sub_use() {
         cat <<EOF
 
 Usage:
-  clashctl sub use [name]
+  clashctl sub use [名称]
 
-切换到指定订阅并使订阅生效。省略 name 时交互选择（* 为当前）。
-裸 clashctl sub 在交互终端下同此。
+切换并启用订阅；省略名称时交互选择。
+启用前会校验订阅与 Mixin 合并后的配置。
 
 EOF
         return 0
@@ -812,7 +821,7 @@ EOF
 }
 
 _sub_use_locked() {
-    local name=$1 rc
+    local name=$1 rc base_existed=true
     _sub_has "$name" || {
         _errorcat "订阅不存在：$name"
         return 1
@@ -829,18 +838,30 @@ _sub_use_locked() {
     _valid_sub_nodes "$path" || return 1
 
     # 切换前备份 BASE：合并校验失败（rc=1）时连同运行配置一起回滚，避免 BASE 与 runtime 不一致
-    cat "$CLASH_CONFIG_BASE" >"${CLASH_CONFIG_BASE}.bak" || {
-        _errorcat "无法备份当前配置（磁盘已满？），已取消切换"
-        return 1
-    }
-    cat "$path" >"$CLASH_CONFIG_BASE"
-    _merge_config_restart
-    rc=$?
-    if [ "$rc" -eq 1 ]; then
-        cat "${CLASH_CONFIG_BASE}.bak" >"$CLASH_CONFIG_BASE" || {
-            _errorcat "回滚失败，原配置备份在 ${CLASH_CONFIG_BASE}.bak，请手动恢复"
+    if [ -e "$CLASH_CONFIG_BASE" ] || [ -L "$CLASH_CONFIG_BASE" ]; then
+        cat "$CLASH_CONFIG_BASE" >"${CLASH_CONFIG_BASE}.bak" || {
+            _errorcat "无法备份当前配置（磁盘已满？），已取消切换"
             return 1
         }
+    else
+        base_existed=false
+    fi
+    rc=0
+    if cat "$path" >"$CLASH_CONFIG_BASE"; then
+        _merge_config_restart || rc=$?
+    else
+        _errorcat '无法写入订阅配置，已取消切换'
+        rc=1
+    fi
+    if [ "$rc" -eq 1 ]; then
+        if [ "$base_existed" = true ]; then
+            cat "${CLASH_CONFIG_BASE}.bak" >"$CLASH_CONFIG_BASE" || {
+                _errorcat "回滚失败，原配置备份在 ${CLASH_CONFIG_BASE}.bak，请手动恢复"
+                return 1
+            }
+        else
+            command rm -f -- "$CLASH_CONFIG_BASE" || return 1
+        fi
         /usr/bin/rm -f "${CLASH_CONFIG_BASE}.bak"
         _errorcat "订阅 [$name] 校验未通过（含 Mixin 合并结果），已回滚"
         return 1
@@ -863,17 +884,21 @@ _sub_update() {
         cat <<EOF
 
 Usage:
-  clashctl sub update [name] [--all] [--convert | --raw] [-t <秒>] [--ua <UA>]
+  clashctl sub update [名称] [选项]
 
-更新订阅（重新下载）。省略 name 时更新当前使用的订阅；无当前订阅时交互选择
-（非交互环境需指定 name 或 --all）。
+重新下载并校验订阅；更新当前订阅后会重新应用配置。
+省略名称时更新当前订阅；没有当前订阅时，仅交互终端可选择。
+默认直接校验下载内容，失败时尝试转换并重新校验。
 
 Options:
-  --all        更新全部订阅
-  --convert    始终经 subconverter 转换（默认 auto：原生有效则直用，否则回退转换）
-  --raw        仅下载，不转换（校验失败即失败）
-  -t, --timeout <秒>  单次命令级下载超时（默认 ${CLASHCTL_SUB_TIMEOUT:-20} 秒，可在 .env 全局配置）
-  --ua <UA>    单次命令级下载 UA（默认 ${CLASHCTL_SUB_UA:-clash-verge/v2.4.0}，可在 .env 全局配置）
+  --all               更新全部订阅
+  --raw               不转换，直接校验下载内容
+  --convert           强制转换后校验
+  -t, --timeout <秒>  下载超时（默认 ${CLASHCTL_SUB_TIMEOUT:-20} 秒）
+  --ua <UA>           请求 User-Agent（默认 ${CLASHCTL_SUB_UA:-clash-verge/v2.4.0}）
+
+--raw 和 --convert 仅对本次更新生效。
+示例：clashctl sub update --all
 
 EOF
         return 0
@@ -986,7 +1011,7 @@ _sub_update_one() {
     local url path
     url=$(_sub_get "$name" url)
     path=$(_sub_get "$name" path)
-    _okcat "✈️ " "更新订阅：[$name] $url"
+    _ui_emit_fd 1 step "更新订阅：[$name] $url"
 
     _sub_download "$url" "$strategy" || {
         _logging_sub "❌ 订阅更新失败：[$name] $url${_SUB_DL_REASON:+ — ${_SUB_DL_REASON}}"
@@ -995,7 +1020,10 @@ ${_SUB_DL_DEBUG_HINT:-转换日志：$BIN_SUBCONVERTER_LOG}"
         return 1
     }
 
-    _with_profiles_lock _sub_update_locked "$name" "$url" "$path" "$_SUB_DL_FILE" "$FETCH_USERINFO"
+    local dl_file=$_SUB_DL_FILE rc=0
+    _with_profiles_lock _sub_update_locked "$name" "$url" "$path" "$dl_file" "$FETCH_USERINFO" || rc=$?
+    [ "$rc" -eq 0 ] || /usr/bin/rm -f -- "$dl_file"
+    return "$rc"
 }
 
 _sub_update_locked() {
@@ -1034,9 +1062,9 @@ _sub_rename() {
         cat <<EOF
 
 Usage:
-  clashctl sub rename <old> <new>
+  clashctl sub rename [旧名称] [新名称]
 
-重命名订阅。省略参数时交互选择并提示输入新名称。
+重命名订阅；省略旧名称时交互选择，省略新名称时提示输入。
 
 EOF
         return 0
@@ -1054,12 +1082,12 @@ EOF
     }
 
     [ -z "$new" ] && {
-        printf '%s' "$(_okcat '✈️ ' "请输入 [$old] 的新名称：")"
+        printf '%s' "请输入 [$old] 的新名称："
         read -r new
     }
     _sub_validate_name "$new" || return 1
     [ "$new" = "$old" ] && {
-        _okcat "名称未变化：$old"
+        _ui_emit_fd 1 info "名称未变化：$old"
         return 0
     }
     _sub_has "$new" && {
@@ -1093,6 +1121,24 @@ _sub_rename_locked() {
 }
 
 _sub_log() {
+    case "${1:-}" in
+    -h | --help)
+        cat <<EOF
+
+Usage:
+  clashctl sub log [-n 行数] [-f]
+
+查看订阅操作日志；默认显示末尾 10 行。选项传给 tail。
+
+Options:
+  -n <行数>  显示末尾指定行数
+  -f         持续显示新日志
+
+EOF
+        return 0
+        ;;
+    esac
+
     [ $# -gt 0 ] && {
         tail "$@" "$CLASH_PROFILES_LOG"
         return
@@ -1103,23 +1149,23 @@ _sub_log() {
 sub_help() {
     cat <<EOF
 
-clashctl sub - 订阅管理工具
+clashctl sub - 订阅管理
 
 Usage:
-  clashctl sub COMMAND [OPTIONS]
+  clashctl sub [命令] [选项]
+
+省略命令时：交互终端选择并启用订阅；非交互环境列出订阅。
 
 Commands:
-  add [-n NAME] <url>   添加订阅（-n 指定名称，-u 添加后立即使用）
-  (无子命令)            交互选择并切换订阅；非交互环境输出列表
-  ls                    查看订阅列表（纯输出，不交互）
-  use [name]            使用订阅（省略 name 则交互选择）
-  del <name>            删除订阅（省略 name 则交互选择）
-  update [name]         更新订阅（省略 name 则更新当前订阅，--all 更新全部）
-  rename <old> <new>    重命名订阅
-  log                   订阅日志
+  add [URL]             添加并校验订阅（--use 添加后立即启用）
+  ls                    列出订阅（别名 list）
+  use [名称]            切换并启用订阅
+  del [名称]            删除订阅（别名 delete）
+  update [名称]         更新订阅（--all 更新全部）
+  rename [旧名称] [新名称]  重命名订阅
+  log                   查看订阅操作日志
 
-Global Options:
-  -h, --help            显示帮助信息
+查看子命令选项，例如：clashctl sub add -h
 
 EOF
 }

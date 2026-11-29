@@ -5,7 +5,7 @@ _download_config() {
     local dest=$1
     local url=$2
     local allow_convert=${3:-true}
-    [ "${url:0:4}" = 'file' ] || _okcat '⏳' '正在下载...'
+    [ "${url:0:4}" = 'file' ] || _ui_emit_fd 1 step '下载订阅'
     _download_raw_config "$dest" "$url" || return 1
     _normalize_sub_config "$dest" || return 1
 
@@ -15,13 +15,15 @@ _download_config() {
     }
 
     _is_native_yaml_config "$dest" && {
-        _okcat '🍃' '检测到原生 Clash/Mihomo 配置'
+        if [ "${CLASHCTL_INSTALL_RUNNING:-}" != 1 ] || [ "${_INSTALL_VERBOSE:-}" = 1 ]; then
+            _ui_emit_fd 1 info '检测到原生 Clash/Mihomo 配置'
+        fi
         _valid_config "$dest" && _valid_sub_nodes "$dest" && return
         [ "$allow_convert" = true ] || {
             _errorcat "raw 模式下原生配置校验失败（未尝试转换），可改用默认策略或 --convert"
             return 1
         }
-        _failcat '🍂' "原生配置验证失败：尝试订阅转换..."
+        _ui_warn "原生配置验证失败：尝试订阅转换..."
         cat "$dest" >"${dest}.raw"
         _download_convert_config "$dest" "$url" || return
         _normalize_sub_config "$dest" || return
@@ -29,14 +31,14 @@ _download_config() {
         return
     }
 
-    _okcat '🍃' '验证订阅配置...'
+    _ui_emit_fd 1 step '验证订阅配置...'
     _valid_config "$dest" && _valid_sub_nodes "$dest" && return
 
     [ "$allow_convert" = true ] || {
         _errorcat "raw 模式下配置校验失败（未尝试转换），可改用默认策略或 --convert"
         return 1
     }
-    _failcat '🍂' "验证失败：尝试订阅转换..."
+    _ui_warn "验证失败：尝试订阅转换..."
     cat "$dest" >"${dest}.raw"
     _download_convert_config "$dest" "$url" || return
     _normalize_sub_config "$dest" || return
@@ -71,13 +73,15 @@ _normalize_sub_config() {
 }
 
 _is_html_response() {
+    # 优先识别原生配置，避免HTML标签触发误判
+    _is_native_yaml_config "$1" && return 1
     LC_ALL=C grep -qiE '<[[:space:]]*(!doctype|html|head|body|title)([[:space:]>]|$)' "$1"
 }
 
 _is_native_yaml_config() {
     "$BIN_YQ" -e '
-      ((.proxies // []) | type == "!!seq" and length > 0) or
-      ((.proxy-providers // {}) | type == "!!map" and length > 0)
+      ((.proxies // []) | (type == "!!seq" and length > 0)) or
+      ((.proxy-providers // {}) | (type == "!!map" and length > 0))
     ' "$1" >/dev/null 2>&1
 }
 
@@ -202,13 +206,14 @@ _detect_subconverter_port() {
     _is_port_used "$BIN_SUBCONVERTER_PORT" && {
         local new_port
         new_port=$(_get_random_port) || return
-        _failcat '🎯' "端口冲突：[subconverter] ${BIN_SUBCONVERTER_PORT} 🎲 随机分配：$new_port"
+        _ui_warn "端口冲突：[subconverter] ${BIN_SUBCONVERTER_PORT}，随机分配：$new_port"
         BIN_SUBCONVERTER_PORT=$new_port
         "$BIN_YQ" -i ".server.port = $new_port" "$BIN_SUBCONVERTER_CONFIG" 2>/dev/null
     }
 }
 
 _start_convert() {
+    [ -x "$BIN_SUBCONVERTER" ] || _ci_provision subconverter || return 1
     [ -x "$BIN_SUBCONVERTER" ] || {
         _errorcat "subconverter 未找到或不可执行：$BIN_SUBCONVERTER"
         return 1
@@ -223,7 +228,13 @@ _start_convert() {
     _detect_subconverter_port
     check_url="http://localhost:${BIN_SUBCONVERTER_PORT}/version"
     BIN_SUBCONVERTER_PID=$(
-        "$BIN_SUBCONVERTER" >"$BIN_SUBCONVERTER_LOG" 2>&1 &
+        (
+            trap - INT TERM HUP
+            if typeset -f operation_lock_release >/dev/null 2>&1; then
+                operation_lock_release || exit 1
+            fi
+            exec "$BIN_SUBCONVERTER"
+        ) </dev/null >"$BIN_SUBCONVERTER_LOG" 2>&1 9>&- &
         echo $!
     )
 
@@ -234,6 +245,7 @@ _start_convert() {
         now=$(date +%s)
         [ $((now - start)) -gt 10 ] && { _errorcat "订阅转换服务未启动，请检查日志：$BIN_SUBCONVERTER_LOG"; return 1; }
     done
+    return 0
 }
 
 _stop_convert() {

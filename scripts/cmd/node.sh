@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+# shellcheck disable=SC1091  # 独立 source（测试）时补载依赖；经 clashctl.sh 加载时已存在。
+declare -F _clashctl_run_in_bash >/dev/null 2>&1 || . "${BASH_SOURCE[0]%/*}/../lib/shell.sh"
+
 # ── 术语约定（内部命名）───────────────────────────────────────
 #   group   策略组：含 .all 成员列表的项（Selector/URLTest…）；用户可见称“策略组”
 #   proxy   节点：无 .all 的叶子代理，可单独测速；用户可见称“节点”
@@ -14,6 +17,12 @@ clashnode() {
         return 0
         ;;
     esac
+
+    # node 使用 Bash 数组和关联数组；交给 Bash 子进程执行。
+    if ! _clashctl_in_bash; then
+        _clashctl_run_in_bash clashnode "$@"
+        return
+    fi
 
     service_is_active >&/dev/null || {
         _failcat "$CLASHCTL_KERNEL 未运行，请先执行 clashctl on"
@@ -183,12 +192,16 @@ _node_now() {
 
 # PUT /proxies/:group  body {"name":"<member>"}；204=成功 400=不可切换 404=组不存在
 _node_apply() {
-    local group=$1 member=$2 enc body code
+    local group=$1 member=$2 enc body code rc
     enc=$(_node_urlencode "$group")
     body=$(NODE=$member "$BIN_YQ" -n -o=json '{"name": strenv(NODE)}') # 安全构造 JSON，免手动转义
     code=$(_node_curl PUT "/proxies/$enc" \
-        -H 'Content-Type: application/json' --data-raw "$body" \
-        -o /dev/null -w '%{http_code}')
+        -H 'Content-Type: application/json' --data-binary "$body" \
+        -o /dev/null -w '%{http_code}') || {
+        rc=$?
+        _failcat "切换失败：控制器请求失败（curl 退出码：$rc）"
+        return 1
+    }
     case $code in
     204) _okcat "已切换 [$group] → $member" ;;
     400) _failcat "切换失败：节点 [$member] 不在策略组 [$group] 内，或该组不可手动切换" ;;
@@ -409,7 +422,7 @@ _node_hint_fzf() {
     command -v fzf >&/dev/null && return 0
 
     _NODE_FZF_HINT_SHOWN=true
-    _okcat '💡' '未检测到 fzf，已使用编号选择；安装 fzf 可启用搜索式选择界面。' >&2
+    _ui_info '未检测到 fzf，已使用编号选择；安装 fzf 可启用搜索式选择界面。'
 }
 
 _node_fzf_preview_dir() {
@@ -530,7 +543,7 @@ _node_pick_group() {
             "${types[$i]}" >&2
     done
     local choice
-    printf '%s' "$(_okcat '✈️ ' "$prompt")" >&2
+    printf '%s' "$prompt" >&2
     read -r choice
     [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le ${#names[@]} ] && {
         printf '%s\n' "${names[$((choice - 1))]}"
@@ -609,7 +622,7 @@ _node_pick_proxy() {
     done
 
     local choice
-    printf '%s' "$(_okcat '✈️ ' "$prompt")" >&2
+    printf '%s' "$prompt" >&2
     read -r choice
     [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le ${#names[@]} ] && {
         printf '%s\n' "${names[$((choice - 1))]}"
@@ -640,7 +653,7 @@ _node_pick_member() {
 
     declare -A delays=()
     if [ "$with_delay" = true ]; then
-        _okcat "正在测速 [$group]（可能需要数秒）..." >&2
+        _ui_step "正在测速 [$group]（可能需要数秒）..."
         [ -n "$url" ] || url=$(_node_default_delay_url)
         [ -n "$timeout" ] || timeout=$(_node_default_delay_timeout)
         while IFS=$'\t' read -r name delay; do
@@ -747,7 +760,7 @@ _node_pick_member() {
         fi
     done
     local choice
-    printf '%s' "$(_okcat '✈️ ' "请选择要切换到的节点（* 为当前）：")" >&2
+    printf '%s' '请选择要切换到的节点（* 为当前）：' >&2
     read -r choice
     [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le ${#members[@]} ] && {
         printf '%s\n' "${members[$((choice - 1))]}"
@@ -934,7 +947,7 @@ _node_delay_group() {
     enc=$(_node_urlencode "$group")
     qs="timeout=${timeout}&url=$(_node_urlencode "$url")"
 
-    _okcat "正在测速策略组 [$group]（可能需要数秒）..."
+    _ui_emit_fd 1 step "正在测速策略组 [$group]（可能需要数秒）..."
     resp=$(_node_curl GET "/group/$enc/delay?$qs" -w $'\n%{http_code}')
     code=${resp##*$'\n'}
     body=${resp%$'\n'*}
@@ -947,7 +960,7 @@ _node_delay_group() {
 
 _node_delay_proxy() {
     local proxy=$1 url=$2 timeout=$3
-    _okcat "正在测速节点 [$proxy]..."
+    _ui_emit_fd 1 step "正在测速节点 [$proxy]..."
     _node_delay_member_rows "$url" "$timeout" "$proxy" | _node_print_delays
 }
 

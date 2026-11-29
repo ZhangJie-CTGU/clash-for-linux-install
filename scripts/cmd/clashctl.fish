@@ -17,16 +17,8 @@ function __clashctl_state_path
     end
 end
 
-function clashon --description 'start clash service and/or enable proxy env'
-    set -l capture 1
+function clashon --description 'enable terminal proxy, starting the kernel if needed'
     if set -q argv[1]
-        switch $argv[1]
-            case -s --service-only -h --help
-                set capture 0
-        end
-    end
-
-    if test $capture -eq 0
         __clashctl_run clashon $argv
         return $status
     end
@@ -47,24 +39,35 @@ function clashon --description 'start clash service and/or enable proxy env'
     source $state
 end
 
-function clashoff --description 'stop clash service and/or disable proxy env'
-    set -l drop_env 1
+function clashoff --description 'disable terminal proxy, optionally stopping the kernel'
     if set -q argv[1]
-        switch $argv[1]
-            case -s --service-only -h --help
-                set drop_env 0
+        if test (count $argv) -ne 1; or test "$argv[1]" != --stop
+            __clashctl_run clashoff $argv
+            return $status
         end
     end
 
+    # 有效的 off 请求始终清理当前终端，即使 --stop 未能停止内核。
+    rm -f -- (__clashctl_state_path)
+    set -e http_proxy https_proxy HTTP_PROXY HTTPS_PROXY \
+        all_proxy ALL_PROXY no_proxy NO_PROXY
     __clashctl_run clashoff $argv
-    set -l rc $status
+end
 
-    if test $drop_env -eq 1
-        rm -f -- (__clashctl_state_path)
-        set -e http_proxy https_proxy HTTP_PROXY HTTPS_PROXY \
-            all_proxy ALL_PROXY no_proxy NO_PROXY
+function clashupdate --description 'update clashctl and reload the current Fish session'
+    __clashctl_run clashupdate $argv
+    set -l rc $status
+    if test $rc -ne 0
+        return $rc
     end
-    return $rc
+    if set -q argv[1]; and contains -- "$argv[1]" -h --help
+        return 0
+    end
+    source "$CLASHCTL_HOME/scripts/cmd/clashctl.fish"
+    or begin
+        echo 'clashctl 已更新，但当前 Fish 加载失败，请重开终端' >&2
+        return 1
+    end
 end
 
 function clashctl
@@ -76,12 +79,18 @@ function clashctl
     switch $sub
         case -h --help help
             set sub help
+        case -v --version
+            set sub version
+        case '-*'
+            echo "Unknown option: $sub" >&2
+            echo "Use 'clashctl help' for usage information." >&2
+            return 1
     end
 
     set -l target clash$sub
     if not functions -q $target
-        echo "Unknown subcommand: $target"
-        echo "Use 'clashctl help' for usage information."
+        echo "Unknown subcommand: $sub" >&2
+        echo "Use 'clashctl help' for usage information." >&2
         return 1
     end
     $target $argv
@@ -92,7 +101,7 @@ if test -d $CLASHCTL_HOME/scripts/cmd
     for cmd_file in $CLASHCTL_HOME/scripts/cmd/*.sh
         set -l base (basename -- $cmd_file .sh)
         switch $base
-            case clashctl on off
+            case clashctl on off update
                 continue
         end
         set -l fn clash$base
