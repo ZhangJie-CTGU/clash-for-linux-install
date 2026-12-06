@@ -143,7 +143,7 @@ _status_dashboard_url() {
     esac
     [ -f "$ui_dir/index.html" ] || return 1
     [[ $controller == *:* ]] || return 1
-    port=$(_status_proxy_port "${controller##*:}") || return 1
+    port=$(_resolve_proxy_port "${controller##*:}") || return 1
     host=$(_status_local_host "${controller%:*}") || return 1
     printf 'http://%s:%s/ui\n' "$host" "$port"
 }
@@ -206,10 +206,10 @@ _status_proxy_addresses() {
         return 0
         ;;
     esac
-    if port=$(_status_proxy_port "$http_port" "$mixed_port"); then
+    if port=$(_resolve_proxy_port "$http_port" "$mixed_port"); then
         http_address="http://${auth_prefix}${host}:${port}"
     fi
-    if port=$(_status_proxy_port "$socks_port" "$mixed_port"); then
+    if port=$(_resolve_proxy_port "$socks_port" "$mixed_port"); then
         socks_address="socks5h://${auth_prefix}${host}:${port}"
     fi
 }
@@ -226,14 +226,6 @@ _status_local_host() {
     case $host in '' | *[!a-zA-Z0-9.:%_-]*) return 1 ;; esac
     case $host in *:*) host="[${host//%/%25}]" ;; esac
     printf '%s\n' "$host"
-}
-
-_status_proxy_port() {
-    local port=${1:-0}
-    [ "$port" != 0 ] || port=${2:-0}
-    [[ $port =~ ^[0-9]+$ ]] && [ "${#port}" -le 5 ] || return 1
-    ((10#$port > 0 && 10#$port <= 65535)) || return 1
-    printf '%d\n' "$((10#$port))"
 }
 
 _status_urlencode() {
@@ -273,9 +265,10 @@ _status_render() {
         labels+=('' 'PID' '主配置' '运行配置' '日志')
         values+=('' "$verbose_pid" "$CLASH_CONFIG_BASE" "$CLASH_CONFIG_RUNTIME" "$log_location")
     fi
-    local index label value columns=${COLUMNS:-} size styled=0 color utf8=0
-    case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in *UTF-8* | *UTF8* | *utf-8* | *utf8*) utf8=1 ;; esac
-    if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ "$utf8" -eq 1 ]; then
+    local index label value columns=${COLUMNS:-} size styled=0 color rule_codepoint
+    # 按当前字符集解码标题横线，en_IN 等 UTF-8 locale 的名称没有编码后缀。
+    printf -v rule_codepoint '%d' "'─"
+    if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && ((rule_codepoint == 0x2500)); then
         case $columns in
         '' | *[!0-9]*)
             # 保存 stdout 的终端描述符，兼容 stdin 重定向及无控制终端的 PTY。
